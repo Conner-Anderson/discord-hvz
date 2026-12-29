@@ -53,24 +53,19 @@ def member_from_string(member_string, db, ctx=None):
 
 
 def generate_tag_tree(db: HvzDb, bot: HVZBot) -> str:
-    # oz_table = db.get_rows('members', 'oz', True) Old, easy way of getting OZs.
     oz_table = _get_ozs(bot, db)
-    # └
-    return _tag_tree_loop(db, bot, oz_table, 0)
+    return _tag_tree_loop(db, bot, oz_table, 0, {row.id for row in oz_table})
 
 
-def _tag_tree_loop(db: HvzDb, bot: HVZBot, table: List[sqlalchemy.engine.Row], level: int, ancestors=None) -> str:
+def _tag_tree_loop(db: HvzDb, bot: HVZBot, table: List[sqlalchemy.engine.Row], level: int,
+                   seen: set[int], ancestors=frozenset()) -> str:
     from .players import player_label
-    ancestors = ancestors or set()
     output = ''
     for i, row in enumerate(table):
         output += '\n'
         output += _add_indention(level, True if i == len(table) - 1 else False)
 
         output += player_label(bot, row.id)
-        if row.id in ancestors:
-            output += ' (cycle in tag records)'
-            continue
         try:
             tags = db.get_rows('tags', 'tagger_id', row.id, exclusion_column_name='revoked_tag', exclusion_value=True)
         # If the player had no tags...
@@ -81,12 +76,26 @@ def _tag_tree_loop(db: HvzDb, bot: HVZBot, table: List[sqlalchemy.engine.Row], l
             output += f', {len(tags)} tag'
             if len(tags) > 1:
                 output += 's'
-            output += ':'
+            path = ancestors | {row.id}
             tagged_members = []
+            repeats = 0
+            cycle = False
             for tag_row in tags:
+                if tag_row.tagged_id in path:
+                    cycle = True
+                    continue
+                if tag_row.tagged_id in seen:
+                    repeats += 1
+                    continue
+                # Reserve children before recursing so siblings and other roots share one tree.
+                seen.add(tag_row.tagged_id)
                 tagged_members.append(db.get_member(tag_row.tagged_id))
-
-            output += _tag_tree_loop(db, bot, tagged_members, level + 1, ancestors | {row.id})
+            if repeats:
+                output += f' ({repeats} already in tree)'
+            if cycle:
+                output += ' (cycle in tag records)'
+            if tagged_members:
+                output += ':' + _tag_tree_loop(db, bot, tagged_members, level + 1, seen, path)
 
     return output
 
