@@ -24,6 +24,60 @@ def dump(obj):
 
 DISCORD_MESSAGE_MAX_LENGTH = 2000
 
+
+def _is_oz(db, player_id) -> bool:
+    try:
+        return bool(db.get_member(player_id).oz)
+    except ValueError:
+        return False
+
+
+def find_dependent_tags(db, revoked_tag):
+    """Return active tags whose tagger loses a valid infection before tagging after revoked_tag is removed."""
+    active_tags = [
+        tag for tag in db.get_table('tags')
+        if not tag.revoked_tag and tag.tag_id != revoked_tag.tag_id
+    ]
+    if not active_tags or _is_oz(db, revoked_tag.tagged_id):
+        return []
+
+    affected_ids = set()
+    dependents = []
+    queue = [revoked_tag.tagged_id]
+
+    while queue:
+        player_id = queue.pop(0)
+        if _is_oz(db, player_id):
+            continue
+        remaining_infections = [
+            tag.tag_time for tag in active_tags
+            if tag.tagged_id == player_id and tag.tag_id not in affected_ids
+        ]
+        earliest_remaining = min(remaining_infections) if remaining_infections else None
+        for tag in active_tags:
+            if tag.tag_id in affected_ids or tag.tagger_id != player_id:
+                continue
+            if earliest_remaining is not None and tag.tag_time >= earliest_remaining:
+                continue
+            affected_ids.add(tag.tag_id)
+            dependents.append(tag)
+            if tag.tagged_id not in queue:
+                queue.append(tag.tagged_id)
+
+    dependents.sort(key=lambda tag: (tag.tag_time, tag.tag_id))
+    return dependents
+
+
+def format_dependent_tags_warning(bot, dependent_tags) -> str:
+    if not dependent_tags:
+        return ''
+    plural = 'tag' if len(dependent_tags) == 1 else 'tags'
+    lines = [
+        f'- Tag {tag.tag_id}: {player_label(bot, tag.tagger_id)} tagged {player_label(bot, tag.tagged_id)}'
+        for tag in dependent_tags
+    ]
+    return f'\nWarning: {len(dependent_tags)} active dependent {plural} may be affected:\n' + '\n'.join(lines)
+
 guild_id_list = [config.server_id]
 
 CONFIG_CHOICES = ['registration', 'tag_logging', 'silent_oz', 'google_sheet_export']
@@ -300,6 +354,8 @@ class AdminCommandsCog(commands.Cog, guild_ids=guild_id_list):
         msg = f'{player_label(bot, tag_row.tagged_id)} is now {faction}.'
 
         msg = f'Tag {tag_id} deleted. ' + msg
+        dependents = find_dependent_tags(bot.db, tag_row)
+        msg = abbreviate_message(msg + format_dependent_tags_warning(bot, dependents), DISCORD_MESSAGE_MAX_LENGTH)
         await ctx.respond(msg)
 
     @tag_group.command(name='edit')
@@ -351,6 +407,8 @@ class AdminCommandsCog(commands.Cog, guild_ids=guild_id_list):
         msg = f'{player_label(bot, tag_row.tagged_id)} is now {faction}.'
 
         msg = f'Tag {tag_id} revoked. ' + msg
+        dependents = find_dependent_tags(bot.db, tag_row)
+        msg = abbreviate_message(msg + format_dependent_tags_warning(bot, dependents), DISCORD_MESSAGE_MAX_LENGTH)
         await ctx.respond(msg)
 
     @tag_group.command(name='restore')
